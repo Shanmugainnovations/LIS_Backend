@@ -68,14 +68,33 @@ def analyze_route(route):
                 valid.append({
                     "lat": str(lat),
                     "lng": str(lng),
-                    "timestamp": p.get("timestamp")
+                    "timestamp": p.get("timestamp"),
+                    "lastTimestamp": p.get("lastTimestamp") or p.get("timestamp")
                 })
         except (ValueError, TypeError):
             continue
 
     if len(valid) < 2:
         if valid:
-            return "0.00", valid, [], {"status": "stationary", "idle_minutes": 0}
+            t_start = parse_iso_timestamp(valid[0].get("timestamp"))
+            t_end = parse_iso_timestamp(valid[0].get("lastTimestamp"))
+            idle_mins = 0.0
+            single_stoppages = []
+            if t_start and t_end:
+                idle_mins = max(0.0, (t_end - t_start).total_seconds() / 60.0)
+                if idle_mins >= 5.0:
+                    single_stoppages.append({
+                        "latitude": valid[0]["lat"],
+                        "longitude": valid[0]["lng"],
+                        "lat": valid[0]["lat"],
+                        "lng": valid[0]["lng"],
+                        "startTime": valid[0].get("timestamp"),
+                        "endTime": valid[0].get("lastTimestamp"),
+                        "durationMinutes": round(idle_mins, 1),
+                        "isCurrent": True,
+                        "isAlert": idle_mins >= 20.0
+                    })
+            return "0.00", valid, single_stoppages, {"status": "stationary", "idle_minutes": round(idle_mins, 1)}
         return "0.00", [], [], {"status": "no_data", "idle_minutes": 0}
 
     # 2. De-spike: Filter cell-tower bounce spikes (A -> B -> C where A and C are close, but B jumped far away)
@@ -142,22 +161,29 @@ def analyze_route(route):
         # Check stoppage / dwell time in same area (~45m radius)
         dist_from_anchor = calculate_distance(float(stop_anchor["lat"]), float(stop_anchor["lng"]), p_lat, p_lng)
         if dist_from_anchor < 45.0:
-            # Continuing stationary period
-            pass
+            # Continuing stationary period - track latest timestamp in this stationary zone
+            stop_last_seen = p.get("lastTimestamp") or p.get("timestamp")
+            if last_valid:
+                last_valid["lastTimestamp"] = stop_last_seen
         else:
             # Rider moved to a new place
-            if stop_start and t1:
+            end_ts_str = (last_valid.get("lastTimestamp") or last_valid.get("timestamp")) if last_valid else None
+            t_stop_end = parse_iso_timestamp(end_ts_str)
+            if stop_start and t_stop_end:
                 t_stop_start = parse_iso_timestamp(stop_start)
                 if t_stop_start:
-                    dur_mins = (t1 - t_stop_start).total_seconds() / 60.0
+                    dur_mins = (t_stop_end - t_stop_start).total_seconds() / 60.0
                     if dur_mins >= 8.0:  # 8+ minutes stationary
                         stoppages.append({
+                            "latitude": stop_anchor["lat"],
+                            "longitude": stop_anchor["lng"],
                             "lat": stop_anchor["lat"],
                             "lng": stop_anchor["lng"],
                             "startTime": stop_start,
-                            "endTime": last_valid.get("timestamp"),
+                            "endTime": end_ts_str,
                             "durationMinutes": round(dur_mins, 1),
-                            "isCurrent": False
+                            "isCurrent": False,
+                            "isAlert": dur_mins >= 20.0
                         })
             stop_anchor = p
             stop_start = p.get("timestamp")
@@ -175,18 +201,22 @@ def analyze_route(route):
     is_current_stopped = False
     if stop_anchor and stop_start and last_valid:
         t_start = parse_iso_timestamp(stop_start)
-        t_end = parse_iso_timestamp(last_valid.get("timestamp")) or timezone.now()
+        end_ts_str = last_valid.get("lastTimestamp") or last_valid.get("timestamp")
+        t_end = parse_iso_timestamp(end_ts_str) or timezone.now()
         if t_start:
             idle_minutes = max(0.0, (t_end - t_start).total_seconds() / 60.0)
             if idle_minutes >= 5.0:
                 is_current_stopped = True
                 stoppages.append({
+                    "latitude": stop_anchor["lat"],
+                    "longitude": stop_anchor["lng"],
                     "lat": stop_anchor["lat"],
                     "lng": stop_anchor["lng"],
                     "startTime": stop_start,
-                    "endTime": last_valid.get("timestamp"),
+                    "endTime": end_ts_str,
                     "durationMinutes": round(idle_minutes, 1),
-                    "isCurrent": True
+                    "isCurrent": True,
+                    "isAlert": idle_minutes >= 20.0
                 })
 
     status_info = {
@@ -232,6 +262,9 @@ def format_location_response(item):
         else:
             final_status = "moving"
 
+    long_stoppages = [s for s in stoppages if float(s.get("durationMinutes", 0)) >= 20.0]
+    long_stop_alert = bool(long_stoppages) or (is_active and float(status_info.get("idle_minutes", 0)) >= 20.0)
+
     return {
         "id": str(item.location_id),
         "sampleCollector": get_employee_name(item.sampleCollector) if item.sampleCollector else item.sampleCollector,
@@ -250,6 +283,8 @@ def format_location_response(item):
         "trackingStatus": final_status,
         "idleMinutes": status_info.get("idle_minutes", 0),
         "stoppages": stoppages,
+        "longStopAlert": long_stop_alert,
+        "longStoppages": long_stoppages,
         "lastUpdated": last_val_time or (item.startTime.isoformat() if item.startTime else timezone.now().isoformat()),
         "routePoints": display_route
     }
@@ -418,20 +453,36 @@ def sample_collector_location(request):
                 })
 
             # ------------------------------------------------
-            # LIVE UPDATE LOCATION
+            # LIVE UPDATE LOCATION (single or batched offline points)
             # ------------------------------------------------
-            curr_lat = data.get("currentLatitude")
-            curr_lng = data.get("currentLongitude")
+            incoming_points = data.get("points")
+            if isinstance(incoming_points, list) and len(incoming_points) > 0:
+                points_to_process = incoming_points
+            elif data.get("currentLatitude") and data.get("currentLongitude"):
+                points_to_process = [{
+                    "latitude": data.get("currentLatitude"),
+                    "longitude": data.get("currentLongitude"),
+                    "timestamp": data.get("timestamp") or timezone.now().isoformat()
+                }]
+            else:
+                points_to_process = []
 
-            if curr_lat and curr_lng:
-                try:
-                    c_lat_f = float(curr_lat)
-                    c_lng_f = float(curr_lng)
-                except (ValueError, TypeError):
-                    c_lat_f, c_lng_f = 0, 0
+            if points_to_process:
+                processed_any = False
+                for pt in points_to_process:
+                    curr_lat = pt.get("latitude") or pt.get("lat")
+                    curr_lng = pt.get("longitude") or pt.get("lng")
+                    pt_ts = pt.get("timestamp") or timezone.now().isoformat()
+                    try:
+                        c_lat_f = float(curr_lat)
+                        c_lng_f = float(curr_lng)
+                    except (ValueError, TypeError):
+                        continue
 
-                # Only process valid coordinates
-                if c_lat_f != 0 and c_lng_f != 0:
+                    if c_lat_f == 0 or c_lng_f == 0:
+                        continue
+
+                    processed_any = True
                     should_append = True
                     if route:
                         last_pt = route[-1]
@@ -439,10 +490,10 @@ def sample_collector_location(request):
                             l_lat_f = float(last_pt.get("lat") or last_pt.get("latitude") or 0)
                             l_lng_f = float(last_pt.get("lng") or last_pt.get("longitude") or 0)
                             dist_from_last = calculate_distance(l_lat_f, l_lng_f, c_lat_f, c_lng_f)
-                            # If moved less than 10 meters, simply update the timestamp of the last point instead of appending duplicate jitter
+                            # If moved less than 10 meters, preserve arrival timestamp and update lastTimestamp
                             if dist_from_last < 10.0:
                                 should_append = False
-                                route[-1]["timestamp"] = timezone.now().isoformat()
+                                route[-1]["lastTimestamp"] = pt_ts
                         except Exception:
                             should_append = True
 
@@ -450,9 +501,11 @@ def sample_collector_location(request):
                         route.append({
                             "lat": str(curr_lat),
                             "lng": str(curr_lng),
-                            "timestamp": timezone.now().isoformat()
+                            "timestamp": pt_ts,
+                            "lastTimestamp": pt_ts
                         })
 
+                if processed_any:
                     live_dist = calc_route_distance_km(route)
                     SampleCollectorLocation.objects.filter(location_id=item.location_id).update(
                         distance_travelled=live_dist,
